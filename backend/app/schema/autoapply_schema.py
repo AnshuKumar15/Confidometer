@@ -172,6 +172,10 @@ class JobMatchResponse(BaseModel):
     skip_reason: Optional[str] = None
     created_at: datetime
     job: Optional[DiscoveredJobResponse] = None
+    cascaded_skipped_ids: Optional[List[int]] = []
+
+    class Config:
+        from_attributes = True
 
 class MatchStatusUpdate(BaseModel):
     status: str # "matched", "applied", "saved", "skipped", "rejected"

@@ -42,7 +42,7 @@ const SKIP_REASONS = [
   }
 ];
 
-export default function SkipFeedbackModal({ isOpen, targetItem, onClose, onConfirmSkip }) {
+export default function SkipFeedbackModal({ isOpen, targetItem, isSubmitting = false, onClose, onConfirmSkip }) {
   const [selectedReasons, setSelectedReasons] = useState([]);
 
   useEffect(() => {
@@ -53,25 +53,27 @@ export default function SkipFeedbackModal({ isOpen, targetItem, onClose, onConfi
 
   useEffect(() => {
     const handleKeyDown = (e) => {
-      if (e.key === "Escape" && isOpen) {
+      if (e.key === "Escape" && isOpen && !isSubmitting) {
         onClose();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, isSubmitting, onClose]);
 
   if (!isOpen || !targetItem) return null;
 
   const job = targetItem.job || targetItem;
 
   const toggleReason = (label) => {
+    if (isSubmitting) return;
     setSelectedReasons((prev) =>
       prev.includes(label) ? prev.filter((r) => r !== label) : [...prev, label]
     );
   };
 
   const handleConfirm = () => {
+    if (isSubmitting) return;
     if (selectedReasons.length === 0) {
       onConfirmSkip(["Candidate skipped without specific reason"]);
     } else {
@@ -93,7 +95,9 @@ export default function SkipFeedbackModal({ isOpen, targetItem, onClose, onConfi
         backdropFilter: "blur(8px)",
         WebkitBackdropFilter: "blur(8px)"
       }}
-      onClick={onClose}
+      onClick={() => {
+        if (!isSubmitting) onClose();
+      }}
     >
       <div
         style={{
@@ -112,6 +116,7 @@ export default function SkipFeedbackModal({ isOpen, targetItem, onClose, onConfi
         {/* Close Button */}
         <button
           onClick={onClose}
+          disabled={isSubmitting}
           style={{
             position: "absolute",
             top: 20,
@@ -196,6 +201,7 @@ export default function SkipFeedbackModal({ isOpen, targetItem, onClose, onConfi
                 key={r.key}
                 onClick={() => toggleReason(r.label)}
                 type="button"
+                disabled={isSubmitting}
                 style={{
                   display: "flex",
                   alignItems: "center",
@@ -205,7 +211,8 @@ export default function SkipFeedbackModal({ isOpen, targetItem, onClose, onConfi
                   background: isSelected ? r.accentBg : "var(--bg-2)",
                   border: isSelected ? `1.5px solid ${r.color}` : "1px solid var(--line)",
                   boxShadow: isSelected ? `0 2px 10px ${r.accentBg}` : "none",
-                  cursor: "pointer",
+                  cursor: isSubmitting ? "not-allowed" : "pointer",
+                  opacity: isSubmitting ? 0.7 : 1,
                   textAlign: "left",
                   color: "inherit",
                   transition: "all 0.15s ease",
@@ -293,20 +300,24 @@ export default function SkipFeedbackModal({ isOpen, targetItem, onClose, onConfi
           }}
         >
           <button
-            onClick={() => onConfirmSkip(["Candidate skipped without specific reason"])}
+            onClick={() => {
+              if (!isSubmitting) onConfirmSkip(["Candidate skipped without specific reason"]);
+            }}
             type="button"
+            disabled={isSubmitting}
             style={{
               background: "transparent",
               border: "none",
               color: "var(--muted)",
               fontSize: "0.83rem",
-              cursor: "pointer",
+              cursor: isSubmitting ? "not-allowed" : "pointer",
+              opacity: isSubmitting ? 0.5 : 1,
               padding: "6px 8px",
               textDecoration: "underline",
               transition: "color 0.15s ease"
             }}
             onMouseEnter={(e) => {
-              e.currentTarget.style.color = "var(--text)";
+              if (!isSubmitting) e.currentTarget.style.color = "var(--text)";
             }}
             onMouseLeave={(e) => {
               e.currentTarget.style.color = "var(--muted)";
@@ -319,8 +330,9 @@ export default function SkipFeedbackModal({ isOpen, targetItem, onClose, onConfi
             <button
               onClick={onClose}
               type="button"
+              disabled={isSubmitting}
               className="aa-btn aa-btn-secondary"
-              style={{ padding: "8px 18px", fontSize: "0.85rem" }}
+              style={{ padding: "8px 18px", fontSize: "0.85rem", opacity: isSubmitting ? 0.5 : 1 }}
             >
               Cancel
             </button>
@@ -332,12 +344,14 @@ export default function SkipFeedbackModal({ isOpen, targetItem, onClose, onConfi
                 padding: "8px 20px",
                 fontSize: "0.85rem",
                 fontWeight: 700,
-                opacity: selectedReasons.length === 0 ? 0.5 : 1,
-                cursor: selectedReasons.length === 0 ? "not-allowed" : "pointer"
+                opacity: isSubmitting || selectedReasons.length === 0 ? 0.5 : 1,
+                cursor: isSubmitting || selectedReasons.length === 0 ? "not-allowed" : "pointer"
               }}
-              disabled={selectedReasons.length === 0}
+              disabled={isSubmitting || selectedReasons.length === 0}
             >
-              Confirm Skip {selectedReasons.length > 0 ? `(${selectedReasons.length})` : ""}
+              {isSubmitting
+                ? "Skipping..."
+                : `Confirm Skip ${selectedReasons.length > 0 ? `(${selectedReasons.length})` : ""}`}
             </button>
           </div>
         </div>

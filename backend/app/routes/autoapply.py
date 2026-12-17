@@ -247,10 +247,7 @@ def get_discovered_jobs(
 
     matches = query.order_by(JobMatch.overall_score.desc(), DiscoveredJob.id.desc()).offset(offset).limit(limit).all()
     for m in matches:
-        if m.job:
-            m.job.__dict__["description"] = None
-            if hasattr(m.job, "_sa_instance_state"):
-                m.job._sa_instance_state.unloaded.discard("description")
+        _clear_deferred_job_description(m)
     return matches
 
 @router.post("/jobs/search")
@@ -319,6 +316,32 @@ async def trigger_job_search(request: Request, current_user: User = Depends(get_
     return {"message": "Job discovery cycle completed"}
 
 
+def _clear_deferred_job_description(match_obj: Optional[JobMatch]) -> None:
+    """Prevent Pydantic serialization from lazy-loading large HTML job descriptions."""
+    if match_obj and match_obj.job:
+        match_obj.job.__dict__["description"] = None
+        if hasattr(match_obj.job, "_sa_instance_state"):
+            match_obj.job._sa_instance_state.unloaded.discard("description")
+
+
+def _bulk_skip_matches(db: Session, match_ids: List[int], skip_reason: str) -> int:
+    """Bulk-skip matched JobMatch rows by ID in chunks without loading ORM objects."""
+    if not match_ids:
+        return 0
+    updated_total = 0
+    for i in range(0, len(match_ids), 500):
+        chunk = match_ids[i:i + 500]
+        updated_total += (
+            db.query(JobMatch)
+            .filter(JobMatch.id.in_(chunk), JobMatch.status == "matched")
+            .update(
+                {JobMatch.status: "skipped", JobMatch.skip_reason: skip_reason},
+                synchronize_session=False
+            )
+        )
+    return updated_total
+
+
 @router.put("/jobs/{match_id}/status", response_model=JobMatchResponse)
 @limiter.limit(RATE_STANDARD)
 def update_job_match_status(
@@ -328,21 +351,29 @@ def update_job_match_status(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    match_record = db.query(JobMatch).filter(JobMatch.id == match_id, JobMatch.user_id == current_user.id).first()
+    match_record = (
+        db.query(JobMatch)
+        .options(joinedload(JobMatch.job).defer(DiscoveredJob.description))
+        .filter(JobMatch.id == match_id, JobMatch.user_id == current_user.id)
+        .first()
+    )
     if not match_record:
         raise HTTPException(status_code=404, detail="Job match not found")
 
     match_record.status = payload.status
+    reasons_list: List[str] = []
     if payload.skip_reason:
         if isinstance(payload.skip_reason, list):
-            match_record.skip_reason = ", ".join(payload.skip_reason)
-            reasons_list = payload.skip_reason
+            reasons_list = [str(r).strip() for r in payload.skip_reason if str(r).strip()]
+            match_record.skip_reason = ", ".join(reasons_list)
         else:
             match_record.skip_reason = str(payload.skip_reason)
-            reasons_list = [r.strip() for r in payload.skip_reason.split(",") if r.strip()]
+            reasons_list = [r.strip() for r in match_record.skip_reason.split(",") if r.strip()]
+
+    cascaded_skipped_ids = set()
 
     # Handle Candidate Skip Feedback & Adaptive Improvement (Multi-Option Support)
-    if payload.status == "skipped" and payload.skip_reason:
+    if payload.status == "skipped" and match_record.skip_reason:
         full_reasons_str = match_record.skip_reason.lower()
         job = match_record.job
         triggered_any = False
@@ -352,17 +383,20 @@ def update_job_match_status(
             triggered_any = True
             if job:
                 job.status = "expired"
-                # Automatically skip any other active matches for this dead job
-                other_matches = db.query(JobMatch).filter(
-                    JobMatch.job_id == job.id,
-                    JobMatch.id != match_record.id,
-                    JobMatch.status == "matched"
-                ).all()
-                for om in other_matches:
-                    om.status = "skipped"
-                    om.skip_reason = "Expired posting (reported by candidate)"
+                expired_ids = [
+                    row[0]
+                    for row in db.query(JobMatch.id)
+                    .filter(
+                        JobMatch.job_id == job.id,
+                        JobMatch.id != match_record.id,
+                        JobMatch.status == "matched"
+                    )
+                    .all()
+                ]
+                _bulk_skip_matches(db, expired_ids, "Expired posting (reported by candidate)")
+                cascaded_skipped_ids.update(expired_ids)
 
-            log = ActivityLog(
+            db.add(ActivityLog(
                 user_id=current_user.id,
                 action="job_deactivated_expired",
                 details={
@@ -372,13 +406,22 @@ def update_job_match_status(
                     "reasons": reasons_list,
                     "learning_action": "Marked job posting as expired; suppressed from future discovery"
                 }
-            )
-            db.add(log)
+            ))
 
         user_prefs = db.query(UserPreferences).filter(UserPreferences.user_id == current_user.id).first()
         pref_locs_clean = [FeedbackLearner.normalize_str(l) for l in (user_prefs.locations or []) if l] if user_prefs else []
         pref_titles_clean = [FeedbackLearner.normalize_str(t) for t in (user_prefs.job_titles or []) if t] if user_prefs else []
-        is_remote_pref = any("remote" in l or "worldwide" in l or "anywhere" in l for l in pref_locs_clean) or any("remote" in (m or "").lower() for m in (user_prefs.work_modes if user_prefs else []))
+        pref_work_modes = (user_prefs.work_modes or []) if user_prefs else []
+        is_remote_pref = (
+            any("remote" in l or "worldwide" in l or "anywhere" in l for l in pref_locs_clean)
+            or any("remote" in (m or "").lower() for m in pref_work_modes)
+        )
+
+        # Expand target city names with known aliases (e.g. Bengaluru <-> Bangalore)
+        expanded_pref_locs = set(pref_locs_clean)
+        for pl in pref_locs_clean:
+            if pl in JobMatcher.CITY_ALIASES:
+                expanded_pref_locs.update(JobMatcher.CITY_ALIASES[pl])
 
         # 2. Location mismatch
         if any(k in full_reasons_str for k in ["location", "city", "relocation", "remote", "onsite"]):
@@ -390,23 +433,37 @@ def update_job_match_status(
             if job and job.location:
                 norm_loc = FeedbackLearner.normalize_str(job.location)
                 is_loc_target = (
-                    any(pl in norm_loc or norm_loc in pl for pl in pref_locs_clean if len(pl) >= 3) or
-                    (is_remote_pref and any(rk in norm_loc for rk in ["remote", "worldwide", "anywhere"]))
+                    any(pl in norm_loc or norm_loc in pl for pl in expanded_pref_locs if len(pl) >= 3)
+                    or (is_remote_pref and any(rk in norm_loc for rk in ["remote", "worldwide", "anywhere"]))
                 )
                 if norm_loc and not is_loc_target and norm_loc not in ["not specified", "unspecified", "none", "remote", "worldwide"]:
-                    other_loc_matches = db.query(JobMatch).join(DiscoveredJob).filter(
-                        JobMatch.user_id == current_user.id,
-                        JobMatch.id != match_record.id,
-                        JobMatch.status == "matched"
-                    ).all()
-                    for om in other_loc_matches:
-                        om_loc = FeedbackLearner.normalize_str(om.job.location if om.job else "")
+                    # Fetch only (id, location) tuples instead of full ORM objects + descriptions to avoid N+1 queries and OOM
+                    loc_candidates = (
+                        db.query(JobMatch.id, DiscoveredJob.location)
+                        .join(DiscoveredJob, JobMatch.job_id == DiscoveredJob.id)
+                        .filter(
+                            JobMatch.user_id == current_user.id,
+                            JobMatch.id != match_record.id,
+                            JobMatch.status == "matched",
+                            DiscoveredJob.location.isnot(None),
+                            DiscoveredJob.location != ""
+                        )
+                        .all()
+                    )
+                    loc_ids_to_skip = []
+                    for om_id, om_loc_raw in loc_candidates:
+                        om_loc = FeedbackLearner.normalize_str(om_loc_raw)
                         if om_loc and (om_loc == norm_loc or (len(norm_loc) >= 5 and (norm_loc in om_loc or om_loc in norm_loc))):
-                            om.status = "skipped"
-                            om.skip_reason = f"Location mismatch: Cascade skipped based on candidate feedback for '{job.location}'"
-                            cascaded_count += 1
+                            loc_ids_to_skip.append(om_id)
 
-            log = ActivityLog(
+                    cascaded_count = _bulk_skip_matches(
+                        db,
+                        loc_ids_to_skip,
+                        f"Location mismatch: Cascade skipped based on candidate feedback for '{job.location}'"
+                    )
+                    cascaded_skipped_ids.update(loc_ids_to_skip)
+
+            db.add(ActivityLog(
                 user_id=current_user.id,
                 action="feedback_location_mismatch",
                 details={
@@ -417,15 +474,14 @@ def update_job_match_status(
                     "cascaded_skipped_count": cascaded_count,
                     "learning_action": f"Recorded location mismatch for '{job_loc}'. Auto-cleaned {cascaded_count} other active matches."
                 }
-            )
-            db.add(log)
+            ))
 
         # 3. Job / Skill mismatch
         if any(k in full_reasons_str for k in ["skill", "stack", "role", "tech"]):
             triggered_any = True
             job_title = job.title if job else ""
-            job_skills = (job.required_skills or [])[:5] if job else []
-            log = ActivityLog(
+            job_skills = list(job.required_skills)[:5] if (job and isinstance(job.required_skills, list)) else []
+            db.add(ActivityLog(
                 user_id=current_user.id,
                 action="feedback_skill_mismatch",
                 details={
@@ -435,8 +491,7 @@ def update_job_match_status(
                     "reasons": reasons_list,
                     "learning_action": f"Recorded candidate skill/role mismatch for '{job_title}'"
                 }
-            )
-            db.add(log)
+            ))
 
         # 4. Experience mismatch
         if any(k in full_reasons_str for k in ["experience", "seniority", "years"]):
@@ -447,21 +502,32 @@ def update_job_match_status(
             # Immediate cascade: Auto-skip only unaligned senior or leadership title patterns
             if job and job.title:
                 norm_title = FeedbackLearner.normalize_str(job.title)
-                is_title_target = any(pt == norm_title or (len(pt) >= 5 and pt == norm_title) for pt in pref_titles_clean)
+                is_title_target = any(pt == norm_title for pt in pref_titles_clean)
                 if norm_title and not is_title_target:
-                    other_exp_matches = db.query(JobMatch).join(DiscoveredJob).filter(
-                        JobMatch.user_id == current_user.id,
-                        JobMatch.id != match_record.id,
-                        JobMatch.status == "matched"
-                    ).all()
-                    for om in other_exp_matches:
-                        om_title = FeedbackLearner.normalize_str(om.job.title if om.job else "")
-                        if om_title and om_title == norm_title:
-                            om.status = "skipped"
-                            om.skip_reason = f"Experience mismatch: Cascade skipped based on candidate feedback for '{job.title}'"
-                            cascaded_exp_count += 1
+                    # Fetch only (id, title) tuples instead of full ORM objects + descriptions to avoid N+1 queries and OOM
+                    exp_candidates = (
+                        db.query(JobMatch.id, DiscoveredJob.title)
+                        .join(DiscoveredJob, JobMatch.job_id == DiscoveredJob.id)
+                        .filter(
+                            JobMatch.user_id == current_user.id,
+                            JobMatch.id != match_record.id,
+                            JobMatch.status == "matched",
+                            DiscoveredJob.title.isnot(None)
+                        )
+                        .all()
+                    )
+                    exp_ids_to_skip = [
+                        om_id for om_id, om_title_raw in exp_candidates
+                        if FeedbackLearner.normalize_str(om_title_raw) == norm_title
+                    ]
+                    cascaded_exp_count = _bulk_skip_matches(
+                        db,
+                        exp_ids_to_skip,
+                        f"Experience mismatch: Cascade skipped based on candidate feedback for '{job.title}'"
+                    )
+                    cascaded_skipped_ids.update(exp_ids_to_skip)
 
-            log = ActivityLog(
+            db.add(ActivityLog(
                 user_id=current_user.id,
                 action="feedback_experience_mismatch",
                 details={
@@ -471,12 +537,11 @@ def update_job_match_status(
                     "cascaded_skipped_count": cascaded_exp_count,
                     "learning_action": f"Calibrating experience tier boundaries for '{job_title}'. Auto-cleaned {cascaded_exp_count} other active matches."
                 }
-            )
-            db.add(log)
+            ))
 
         # 5. General fallback
         if not triggered_any:
-            log = ActivityLog(
+            db.add(ActivityLog(
                 user_id=current_user.id,
                 action="job_skipped_general",
                 details={
@@ -484,8 +549,7 @@ def update_job_match_status(
                     "title": job.title if job else "",
                     "reasons": reasons_list
                 }
-            )
-            db.add(log)
+            ))
 
     # If marked as applied, create or update Application record to 'submitted'
     if payload.status == "applied":
@@ -507,15 +571,22 @@ def update_job_match_status(
             if not app_record.applied_at:
                 app_record.applied_at = datetime.now(timezone.utc)
 
-        log = ActivityLog(
+        db.add(ActivityLog(
             user_id=current_user.id,
             action="job_applied_manually",
             details={"job_id": match_record.job_id, "title": match_record.job.title if match_record.job else ""}
-        )
-        db.add(log)
+        ))
 
     db.commit()
-    db.refresh(match_record)
+    match_record = (
+        db.query(JobMatch)
+        .options(joinedload(JobMatch.job).defer(DiscoveredJob.description))
+        .filter(JobMatch.id == match_id, JobMatch.user_id == current_user.id)
+        .first()
+    )
+    _clear_deferred_job_description(match_record)
+    if match_record:
+        match_record.cascaded_skipped_ids = sorted(cascaded_skipped_ids)
     return match_record
 
 

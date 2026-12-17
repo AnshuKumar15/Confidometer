@@ -41,6 +41,7 @@ export default function DiscoveredJobsPage() {
   const [hasMore, setHasMore] = useState(true);
   const [searching, setSearching] = useState(false);
   const [skipTarget, setSkipTarget] = useState(null);
+  const [skipping, setSkipping] = useState(false);
 
   const loadJobs = useCallback(async (isLoadMore = false) => {
     if (isLoadMore) {
@@ -117,17 +118,22 @@ export default function DiscoveredJobsPage() {
   };
 
   const handleSkip = (itemOrId) => {
+    if (skipping) return;
     const item = typeof itemOrId === "object" ? itemOrId : jobs.find((j) => j.id === itemOrId);
     setSkipTarget(item || { id: itemOrId });
   };
 
   const handleConfirmSkip = async (reasons) => {
-    if (!skipTarget) return;
+    if (!skipTarget || skipping) return;
     const matchId = skipTarget.id;
+    setSkipping(true);
     try {
       const reasonsArray = Array.isArray(reasons) ? reasons : [reasons];
-      await updateJobMatchStatus(matchId, "skipped", reasonsArray);
-      setJobs((prev) => prev.filter((item) => item.id !== matchId));
+      const res = await updateJobMatchStatus(matchId, "skipped", reasonsArray);
+      const cascadedIds = Array.isArray(res?.cascaded_skipped_ids) ? res.cascaded_skipped_ids : [];
+      const removedIds = new Set([matchId, ...cascadedIds]);
+      setJobs((prev) => prev.filter((item) => !removedIds.has(item.id)));
+      setSkipTarget(null);
 
       if (reasonsArray.some((r) => r.toLowerCase().includes("no longer") || r.toLowerCase().includes("expired"))) {
         toast.info("Marked as closed. ApplyBuddy will not recommend this listing.");
@@ -144,9 +150,9 @@ export default function DiscoveredJobsPage() {
       }
     } catch (err) {
       console.error("Failed to skip job:", err);
-      toast.error("Failed to skip job. Please try again.");
+      toast.error(err?.message || "Failed to skip job. Please try again.");
     } finally {
-      setSkipTarget(null);
+      setSkipping(false);
     }
   };
 
@@ -336,7 +342,10 @@ export default function DiscoveredJobsPage() {
       <SkipFeedbackModal
         isOpen={!!skipTarget}
         targetItem={skipTarget}
-        onClose={() => setSkipTarget(null)}
+        isSubmitting={skipping}
+        onClose={() => {
+          if (!skipping) setSkipTarget(null);
+        }}
         onConfirmSkip={handleConfirmSkip}
       />
     </div>

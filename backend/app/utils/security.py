@@ -74,8 +74,10 @@ def get_current_user(token: str = Depends(oauth2_scheme)):
         raise HTTPException(status_code=401, detail="Invalid token claims")
 
     db = SessionLocal()
-    user = db.query(User).filter(User.email == email).first()
-    db.close()
+    try:
+        user = db.query(User).filter(User.email == email).first()
+    finally:
+        db.close()
 
     if user is None:
         raise HTTPException(status_code=401, detail="User not found")

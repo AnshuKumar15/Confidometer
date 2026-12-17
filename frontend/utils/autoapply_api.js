@@ -1,7 +1,7 @@
 import { getToken, clearSession } from "@/utils/auth";
 import { getApiBase } from "@/utils/api";
 
-async function request(path, { method = "GET", body, auth = true, headers = {} } = {}, retries = 3) {
+async function request(path, { method = "GET", body, auth = true, headers = {}, timeoutMs = 0 } = {}, retries = 3) {
   const finalHeaders = {
     ...headers
   };
@@ -35,12 +35,15 @@ async function request(path, { method = "GET", body, auth = true, headers = {} }
   let attempt = 0;
   while (attempt < retries) {
     const baseUrl = getApiBase();
+    const controller = timeoutMs > 0 ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
       res = await fetch(`${baseUrl}${cleanPath}`, {
         method,
         headers: finalHeaders,
         body: payload,
-        cache: "no-store"
+        cache: "no-store",
+        ...(controller ? { signal: controller.signal } : {})
       });
 
       if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < retries - 1) {
@@ -53,9 +56,14 @@ async function request(path, { method = "GET", body, auth = true, headers = {} }
     } catch (fetchError) {
       attempt++;
       if (attempt >= retries) {
+        if (fetchError?.name === "AbortError") {
+          throw new Error("Request timed out. Please try again.");
+        }
         throw fetchError;
       }
       await new Promise((resolve) => setTimeout(resolve, 2500 * attempt));
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
     }
   }
 
@@ -165,10 +173,15 @@ export function triggerJobSearch() {
 export function updateJobMatchStatus(matchId, status, skip_reason = null) {
   const body = { status };
   if (skip_reason) body.skip_reason = skip_reason;
-  return request(`/autoapply/jobs/${matchId}/status`, {
-    method: "PUT",
-    body
-  });
+  return request(
+    `/autoapply/jobs/${matchId}/status`,
+    {
+      method: "PUT",
+      body,
+      timeoutMs: 25000
+    },
+    1
+  );
 }
 
 export function getApplications(status = null) {

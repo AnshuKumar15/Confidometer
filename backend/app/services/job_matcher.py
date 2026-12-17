@@ -19,6 +19,27 @@ class JobMatcher:
     - Industry & Title Alignment (20%)
     """
 
+    # City aliases dictionary (expandable, bidirectionally normalized)
+    CITY_ALIASES = {
+        "bengaluru": ["bengaluru", "bangalore", "whitefield", "electronic city", "koramangala", "bellandur", "indiranagar", "marathahalli"],
+        "bangalore": ["bengaluru", "bangalore", "whitefield", "electronic city", "koramangala", "bellandur", "indiranagar", "marathahalli"],
+        "delhi": ["delhi", "delhi-ncr", "new delhi", "noida", "gurgaon", "gurugram", "faridabad", "ghaziabad"],
+        "delhi-ncr": ["delhi", "delhi-ncr", "new delhi", "noida", "gurgaon", "gurugram", "faridabad", "ghaziabad"],
+        "gurgaon": ["gurgaon", "gurugram", "delhi", "delhi-ncr"],
+        "gurugram": ["gurgaon", "gurugram", "delhi", "delhi-ncr"],
+        "noida": ["noida", "greater noida", "delhi", "delhi-ncr"],
+        "mumbai": ["mumbai", "bombay", "navi mumbai", "thane", "andheri", "powai", "bkc"],
+        "pune": ["pune", "hinjewadi", "magarpatta", "kharadi", "baner", "wakad", "hadapsar"],
+        "kolkata": ["kolkata", "calcutta", "salt lake", "new town"],
+        "chennai": ["chennai", "madras", "omr", "taramani", "guindy"],
+        "hyderabad": ["hyderabad", "secunderabad", "cyberabad", "hitec city", "gachibowli", "madhapur", "kondapur"],
+        "ahmedabad": ["ahmedabad", "gandhinagar", "gift city"],
+        "san francisco": ["san francisco", "sf", "bay area", "san francisco bay area"],
+        "new york": ["new york", "nyc", "new york city"],
+        "london": ["london", "greater london"],
+        "washington dc": ["washington dc", "washington d.c.", "dc area"]
+    }
+
     @staticmethod
     def _normalize_experience(user_exp: Optional[str]) -> str:
         """
@@ -424,26 +445,7 @@ class JobMatcher:
         else:
             job_is_remote = any(k in loc_clean for k in ["remote", "anywhere", "worldwide", "work from home", "wfh", "telecommute"])
 
-        # City aliases dictionary (expandable, bidirectionally normalized)
-        CITY_ALIASES = {
-            "bengaluru": ["bengaluru", "bangalore", "whitefield", "electronic city", "koramangala", "bellandur", "indiranagar", "marathahalli"],
-            "bangalore": ["bengaluru", "bangalore", "whitefield", "electronic city", "koramangala", "bellandur", "indiranagar", "marathahalli"],
-            "delhi": ["delhi", "delhi-ncr", "new delhi", "noida", "gurgaon", "gurugram", "faridabad", "ghaziabad"],
-            "delhi-ncr": ["delhi", "delhi-ncr", "new delhi", "noida", "gurgaon", "gurugram", "faridabad", "ghaziabad"],
-            "gurgaon": ["gurgaon", "gurugram", "delhi", "delhi-ncr"],
-            "gurugram": ["gurgaon", "gurugram", "delhi", "delhi-ncr"],
-            "noida": ["noida", "greater noida", "delhi", "delhi-ncr"],
-            "mumbai": ["mumbai", "bombay", "navi mumbai", "thane", "andheri", "powai", "bkc"],
-            "pune": ["pune", "hinjewadi", "magarpatta", "kharadi", "baner", "wakad", "hadapsar"],
-            "kolkata": ["kolkata", "calcutta", "salt lake", "new town"],
-            "chennai": ["chennai", "madras", "omr", "taramani", "guindy"],
-            "hyderabad": ["hyderabad", "secunderabad", "cyberabad", "hitec city", "gachibowli", "madhapur", "kondapur"],
-            "ahmedabad": ["ahmedabad", "gandhinagar", "gift city"],
-            "san francisco": ["san francisco", "sf", "bay area", "san francisco bay area"],
-            "new york": ["new york", "nyc", "new york city"],
-            "london": ["london", "greater london"],
-            "washington dc": ["washington dc", "washington d.c.", "dc area"]
-        }
+        CITY_ALIASES = JobMatcher.CITY_ALIASES
 
         # Map candidate target locations to geographical regions
         user_regions = set()
